@@ -9,17 +9,333 @@
 
 const express = require('express');
 const cors = require('cors');
+const fs = require('fs');
+const path = require('path');
 require('dotenv').config();
 
 const app = express();
 
 const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const HEATMAP_API_KEY = process.env.HEATMAP_API_KEY || 'dev-heatmap-key-change-me';
 
 const GEMINI_MODEL = 'gemini-3.5-flash';
 
 const GEMINI_URL =
   `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+
+// ─────────────────────────────────────────────
+// PERSISTENT HEATMAP STORE (file-based)
+// ─────────────────────────────────────────────
+
+const HEATMAP_STORE_PATH = path.join(
+  __dirname,
+  'heatmap_sessions.json'
+);
+
+function loadHeatmapStore() {
+
+  try {
+
+    if (!fs.existsSync(HEATMAP_STORE_PATH)) {
+
+      fs.writeFileSync(
+        HEATMAP_STORE_PATH,
+        JSON.stringify({}, null, 2)
+      );
+
+      return {};
+
+    }
+
+    const raw = fs.readFileSync(HEATMAP_STORE_PATH, 'utf8');
+
+    return JSON.parse(raw);
+
+  } catch (error) {
+
+    console.error(
+      '[Heatmap Store] Load failed:',
+      error.message
+    );
+
+    return {};
+
+  }
+
+}
+
+function saveHeatmapStore(store) {
+
+  try {
+
+    fs.writeFileSync(
+      HEATMAP_STORE_PATH,
+      JSON.stringify(store, null, 2)
+    );
+
+  } catch (error) {
+
+    console.error(
+      '[Heatmap Store] Save failed:',
+      error.message
+    );
+
+  }
+
+}
+
+let heatmapSessions = loadHeatmapStore();
+
+// Persist to disk every 30 seconds.
+setInterval(() => {
+
+  saveHeatmapStore(heatmapSessions);
+
+}, 30000);
+
+// Persist on process exit.
+process.on('exit', () => {
+
+  saveHeatmapStore(heatmapSessions);
+
+});
+
+// ─────────────────────────────────────────────
+// RATE LIMITING
+// ─────────────────────────────────────────────
+
+const rateLimitStore = new Map();
+
+const RATE_LIMIT_WINDOW_MS = 60000; // 1 minute
+const RATE_LIMIT_MAX_REQUESTS = 30; // per window
+
+function rateLimiter(req, res, next) {
+
+  const ip = req.ip || req.connection.remoteAddress || 'unknown';
+
+  const now = Date.now();
+
+  const entry = rateLimitStore.get(ip) || { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+
+  if (now > entry.resetAt) {
+
+    entry.count = 1;
+    entry.resetAt = now + RATE_LIMIT_WINDOW_MS;
+
+  } else {
+
+    entry.count += 1;
+
+  }
+
+  rateLimitStore.set(ip, entry);
+
+  if (entry.count > RATE_LIMIT_MAX_REQUESTS) {
+
+    return res.status(429).json({
+      error: 'Too many requests. Please slow down.'
+    });
+
+  }
+
+  next();
+
+}
+
+function cleanRateLimitStore() {
+
+  const now = Date.now();
+
+  for (const [ip, entry] of rateLimitStore.entries()) {
+
+    if (now > entry.resetAt) {
+
+      rateLimitStore.delete(ip);
+
+    }
+
+  }
+
+}
+
+setInterval(cleanRateLimitStore, RATE_LIMIT_WINDOW_MS);
+
+// ─────────────────────────────────────────────
+// AUTHENTICATION (API Key)
+// ─────────────────────────────────────────────
+
+function authenticateHeatmap(req, res, next) {
+
+  // Skip auth for non-heatmap routes.
+  if (!req.path.startsWith('/api/heatmap')) {
+
+    return next();
+
+  }
+
+  const apiKey = req.headers['x-heatmap-api-key'] || req.query.api_key;
+
+  if (!apiKey || apiKey !== HEATMAP_API_KEY) {
+
+    return res.status(401).json({
+      error: 'Invalid or missing API key.'
+    });
+
+  }
+
+  next();
+
+}
+
+// ─────────────────────────────────────────────
+// URL VALIDATION
+// ─────────────────────────────────────────────
+
+function isValidUrl(url) {
+
+  if (!url || typeof url !== 'string') return false;
+
+  try {
+
+    const parsed = new URL(url);
+
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+
+  } catch {
+
+    return false;
+
+  }
+
+}
+
+
+
+// ─────────────────────────────────────────────
+// HEATMAP METRIC COMPUTATIONS
+// ─────────────────────────────────────────────
+
+// Compute Active Reasoning Index from session telemetry.
+function computeActiveReasoningIndex(session) {
+
+  const totalTime =
+    session.activeReasoningTimeMs +
+    session.passiveInputTimeMs +
+    session.socraticDialogueTimeMs +
+    session.crosswireSynthesisTimeMs;
+
+  if (totalTime <= 0) return 0;
+
+  const reasoningTime =
+    session.activeReasoningTimeMs +
+    session.socraticDialogueTimeMs +
+    session.crosswireSynthesisTimeMs;
+
+  return Math.round((reasoningTime / totalTime) * 100);
+}
+
+// Compute Thinking Composition Breakdown.
+function computeThinkingComposition(session) {
+
+  const totalTime =
+    session.activeReasoningTimeMs +
+    session.passiveInputTimeMs +
+    session.socraticDialogueTimeMs +
+    session.crosswireSynthesisTimeMs;
+
+  if (totalTime <= 0) {
+    return {
+      socraticDialogue: 0,
+      crosswireSynthesis: 0,
+      passiveInput: 0
+    };
+  }
+
+  return {
+    socraticDialogue: Math.round(
+      (session.socraticDialogueTimeMs / totalTime) * 100
+    ),
+    crosswireSynthesis: Math.round(
+      (session.crosswireSynthesisTimeMs / totalTime) * 100
+    ),
+    passiveInput: Math.round(
+      (session.passiveInputTimeMs / totalTime) * 100
+    )
+  };
+}
+
+// Compute Document-Level Friction Map.
+function computeFrictionMap(session) {
+
+  const frictionScores = [];
+
+  (session.sections || []).forEach(section => {
+
+    let friction = 0;
+
+    // Bias flags increase friction.
+    friction += (section.biasFlags || 0) * 20;
+
+    // Cliché flags increase friction.
+    friction += (section.clicheFlags || 0) * 15;
+
+    // Multiple edits on a section indicate cognitive resistance.
+    friction += Math.min((section.edits || 0) * 5, 30);
+
+    // Low keystroke-to-time ratio suggests struggle.
+    if (
+      section.timeSpentMs > 0 &&
+      section.keystrokes < section.timeSpentMs / 1000
+    ) {
+      friction += 15;
+    }
+
+    frictionScores.push({
+      paragraphId: section.paragraphId || 'unknown',
+      text: section.text || '',
+      frictionScore: Math.min(friction, 100),
+      timeSpentMs: section.timeSpentMs || 0,
+      keystrokes: section.keystrokes || 0,
+      pasteEvents: section.pasteEvents || 0,
+      socraticInteractions: section.socraticInteractions || 0,
+      biasFlags: section.biasFlags || 0,
+      clicheFlags: section.clicheFlags || 0,
+      edits: section.edits || 0
+    });
+  });
+
+  // Sort by friction descending, return top 10.
+  return frictionScores
+    .sort((a, b) => b.frictionScore - a.frictionScore)
+    .slice(0, 10);
+}
+
+
+
+
+// ─────────────────────────────────────────────
+// ERROR HELPER
+// ─────────────────────────────────────────────
+
+// Returns a user-facing error message instead of raw technical details.
+function friendlyError(err) {
+
+  const message = err?.message || 'An unexpected error.';
+
+  // Already user-friendly (from callGemini).
+  if (
+    message.includes('temporarily busy') ||
+    message.includes('temporarily unavailable') ||
+    message.includes('authentication error') ||
+    message.includes('encountered an error')
+  ) {
+    return message;
+  }
+
+  // Technical errors — show a generic friendly message instead.
+  return 'The AI service encountered an error. Please try again.';
+}
 
 // ─────────────────────────────────────────────
 // STARTUP
@@ -38,7 +354,50 @@ if (!GEMINI_API_KEY) {
 // ─────────────────────────────────────────────
 
 app.use(cors({
-  origin: '*'
+
+  origin: (origin, callback) => {
+
+    // Allow requests with no origin (mobile apps, etc.) — but require auth.
+    if (!origin) return callback(null, true);
+
+    const allowedOrigins = [
+
+      'https://docs.google.com',
+
+      'https://www.notion.so',
+
+      'https://app.notion.com',
+
+      /^chrome-extension:\/\/[a-z]{32}$/
+
+    ];
+
+    const isAllowed = allowedOrigins.some(
+
+      pattern =>
+
+        typeof pattern === 'string'
+
+          ? origin === pattern
+
+          : pattern.test(origin)
+
+    );
+
+    if (isAllowed) {
+
+      return callback(null, true);
+
+    }
+
+    console.warn('[CORS] Blocked origin:', origin);
+
+    return callback(new Error('Not allowed by CORS'));
+
+  },
+
+  credentials: true
+
 }));
 
 app.use(express.json({
@@ -123,9 +482,23 @@ async function callGemini({
       responseText
     );
 
-    throw new Error(
-      `Gemini API request failed with status ${response.status}.`
-    );
+    // User-friendly error messages for common Gemini API failures.
+    let friendlyMessage;
+
+    if (response.status === 429) {
+      friendlyMessage =
+        'The AI service is temporarily busy. Please try again in a moment.';
+    } else if (response.status === 503) {
+      friendlyMessage =
+        'The AI service is temporarily unavailable. Please try again later.';
+    } else if (response.status === 401 || response.status === 403) {
+      friendlyMessage = 'AI service authentication error.';
+    } else {
+      friendlyMessage =
+        'The AI service encountered an error. Please try again.';
+    }
+
+    throw new Error(friendlyMessage);
   }
 
   let data;
@@ -228,6 +601,101 @@ async function callGemini({
       'Gemini returned invalid JSON.'
     );
   }
+}
+
+// Compute Active Reasoning Index from session telemetry.
+function computeActiveReasoningIndex(session) {
+
+  const totalTime =
+    session.activeReasoningTimeMs +
+    session.passiveInputTimeMs +
+    session.socraticDialogueTimeMs +
+    session.crosswireSynthesisTimeMs;
+
+  if (totalTime <= 0) return 0;
+
+  const reasoningTime =
+    session.activeReasoningTimeMs +
+    session.socraticDialogueTimeMs +
+    session.crosswireSynthesisTimeMs;
+
+  return Math.round((reasoningTime / totalTime) * 100);
+}
+
+// Compute Thinking Composition Breakdown.
+function computeThinkingComposition(session) {
+
+  const totalTime =
+    session.activeReasoningTimeMs +
+    session.passiveInputTimeMs +
+    session.socraticDialogueTimeMs +
+    session.crosswireSynthesisTimeMs;
+
+  if (totalTime <= 0) {
+    return {
+      socraticDialogue: 0,
+      crosswireSynthesis: 0,
+      passiveInput: 0
+    };
+  }
+
+  return {
+    socraticDialogue: Math.round(
+      (session.socraticDialogueTimeMs / totalTime) * 100
+    ),
+    crosswireSynthesis: Math.round(
+      (session.crosswireSynthesisTimeMs / totalTime) * 100
+    ),
+    passiveInput: Math.round(
+      (session.passiveInputTimeMs / totalTime) * 100
+    )
+  };
+}
+
+// Compute Document-Level Friction Map.
+function computeFrictionMap(session) {
+
+  const frictionScores = [];
+
+  (session.sections || []).forEach(section => {
+
+    let friction = 0;
+
+    // Bias flags increase friction.
+    friction += (section.biasFlags || 0) * 20;
+
+    // Cliché flags increase friction.
+    friction += (section.clicheFlags || 0) * 15;
+
+    // Multiple edits on a section indicate cognitive resistance.
+    friction += Math.min((section.edits || 0) * 5, 30);
+
+    // Low keystroke-to-time ratio suggests struggle.
+    if (
+      section.timeSpentMs > 0 &&
+      section.keystrokes < section.timeSpentMs / 1000
+    ) {
+      friction += 15;
+    }
+
+    frictionScores.push({
+      paragraphId: section.paragraphId || 'unknown',
+      text: section.text || '',
+      frictionScore: Math.min(friction, 100),
+      timeSpentMs: section.timeSpentMs || 0,
+      keystrokes: section.keystrokes || 0,
+      pasteEvents: section.pasteEvents || 0,
+      socraticInteractions: section.socraticInteractions || 0,
+      biasFlags: section.biasFlags || 0,
+      clicheFlags: section.clicheFlags || 0,
+      edits: section.edits || 0
+    });
+  });
+
+  // Sort by friction descending, return top 10.
+  return frictionScores
+    .sort((a, b) => b.frictionScore - a.frictionScore)
+    .slice(0, 10);
 }
 
 // ─────────────────────────────────────────────
@@ -333,7 +801,7 @@ Keep challenge_tooltip short and useful.
     );
 
     return res.status(500).json({
-      error: err.message,
+      error: friendlyError(err),
       cliches_found: []
     });
   }
@@ -536,7 +1004,7 @@ Do not invent information.
     );
 
     return res.status(500).json({
-      error: err.message
+      error: friendlyError(err)
     });
   }
 });
@@ -639,7 +1107,7 @@ Do not invent fake scientific facts.
     );
 
     return res.status(500).json({
-      error: err.message
+      error: friendlyError(err)
     });
   }
 });
@@ -648,7 +1116,11 @@ Do not invent fake scientific facts.
 // ROUTE 4: HEAT MAP
 // ─────────────────────────────────────────────
 
-app.post('/api/heatmap', async (req, res) => {
+app.post(
+  '/api/heatmap',
+  authenticateHeatmap,
+  rateLimiter,
+  async (req, res) => {
 
   try {
 
@@ -802,7 +1274,7 @@ Do not invent research that is not represented by the tabs.
     );
 
     return res.status(500).json({
-      error: err.message
+      error: friendlyError(err)
     });
   }
 });
@@ -886,7 +1358,485 @@ Do not use markdown.
     );
 
     return res.status(500).json({
-      error: err.message
+      error: friendlyError(err)
+    });
+  }
+});
+
+// ─────────────────────────────────────────────
+// ROUTE 6: HEATMAP SESSION START
+// ─────────────────────────────────────────────
+
+app.post(
+  '/api/heatmap/session/start',
+  authenticateHeatmap,
+  rateLimiter,
+  async (req, res) => {
+
+  try {
+
+    const {
+      documentUrl,
+      documentTitle,
+      userId
+    } = req.body;
+
+    // Validate documentUrl if provided.
+    if (documentUrl && !isValidUrl(documentUrl)) {
+
+      return res.status(400).json({
+        error: 'Invalid documentUrl.'
+      });
+
+    }
+
+    const sessionId =
+      `hm_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+
+    const session = {
+
+      sessionId,
+      documentUrl: documentUrl || '',
+      documentTitle: documentTitle || '',
+      userId: userId || null,
+      startTime: Date.now(),
+      endTime: null,
+      sections: [],
+      activeReasoningTimeMs: 0,
+      passiveInputTimeMs: 0,
+      socraticDialogueTimeMs: 0,
+      crosswireSynthesisTimeMs: 0,
+      totalKeystrokes: 0,
+      totalPasteEvents: 0,
+      totalSocraticInteractions: 0,
+      status: 'active'
+    };
+
+    heatmapSessions[sessionId] = session;
+
+    // Persist immediately on session creation.
+    saveHeatmapStore(heatmapSessions);
+
+    console.log(
+      '[/api/heatmap/session/start]',
+      { sessionId, documentTitle }
+    );
+
+    return res.json({
+      sessionId,
+      status: 'active',
+      startTime: session.startTime
+    });
+
+  } catch (err) {
+
+    console.error(
+      '[/api/heatmap/session/start]',
+      err.message
+    );
+
+    return res.status(500).json({
+      error: friendlyError(err)
+    });
+  }
+});
+
+// ─────────────────────────────────────────────
+// ROUTE 7: HEATMAP SESSION UPDATE
+// ─────────────────────────────────────────────
+
+app.post(
+  '/api/heatmap/session/update',
+  authenticateHeatmap,
+  rateLimiter,
+  async (req, res) => {
+
+  try {
+
+    const {
+      sessionId,
+      section,
+      timeDeltaMs,
+      category
+    } = req.body;
+
+    if (!sessionId) {
+
+      return res.status(400).json({
+        error: 'sessionId required'
+      });
+    }
+
+    const session = heatmapSessions[sessionId];
+
+    if (!session) {
+
+      return res.status(404).json({
+        error: 'Session not found.'
+      });
+    }
+
+    // Update section-level telemetry.
+    if (section) {
+
+      let existingSection = session.sections.find(
+        s => s.paragraphId === section.paragraphId
+      );
+
+      if (!existingSection) {
+
+        existingSection = {
+          paragraphId: section.paragraphId || 'unknown',
+          text: section.text || '',
+          timeSpentMs: 0,
+          keystrokes: 0,
+          pasteEvents: 0,
+          socraticInteractions: 0,
+          biasFlags: 0,
+          clicheFlags: 0,
+          edits: 0
+        };
+
+        session.sections.push(existingSection);
+      }
+
+      if (section.timeSpentMs !== undefined) {
+        existingSection.timeSpentMs += section.timeSpentMs;
+      }
+
+      if (section.keystrokes !== undefined) {
+        existingSection.keystrokes += section.keystrokes;
+        session.totalKeystrokes += section.keystrokes;
+      }
+
+      if (section.pasteEvents !== undefined) {
+        existingSection.pasteEvents += section.pasteEvents;
+        session.totalPasteEvents += section.pasteEvents;
+      }
+
+      if (section.socraticInteractions !== undefined) {
+        existingSection.socraticInteractions += section.socraticInteractions;
+        session.totalSocraticInteractions += section.socraticInteractions;
+      }
+
+      if (section.biasFlags !== undefined) {
+        existingSection.biasFlags += section.biasFlags;
+      }
+
+      if (section.clicheFlags !== undefined) {
+        existingSection.clicheFlags += section.clicheFlags;
+      }
+
+      if (section.edits !== undefined) {
+        existingSection.edits += section.edits;
+      }
+    }
+
+    // Update category-level time totals.
+    if (timeDeltaMs && category) {
+
+      switch (category) {
+
+        case 'activeReasoning':
+          session.activeReasoningTimeMs += timeDeltaMs;
+          break;
+
+        case 'passiveInput':
+          session.passiveInputTimeMs += timeDeltaMs;
+          break;
+
+        case 'socraticDialogue':
+          session.socraticDialogueTimeMs += timeDeltaMs;
+          break;
+
+        case 'crosswireSynthesis':
+          session.crosswireSynthesisTimeMs += timeDeltaMs;
+          break;
+
+        default:
+          break;
+      }
+    }
+
+    console.log(
+      '[/api/heatmap/session/update]',
+      { sessionId, hasSection: !!section, timeDeltaMs, category }
+    );
+
+    // Persist immediately on update.
+    saveHeatmapStore(heatmapSessions);
+
+    return res.json({
+      sessionId,
+      status: 'updated',
+      timestamp: Date.now()
+    });
+
+  } catch (err) {
+
+    console.error(
+      '[/api/heatmap/session/update]',
+      err.message
+    );
+
+    return res.status(500).json({
+      error: friendlyError(err)
+    });
+  }
+});
+
+// ─────────────────────────────────────────────
+// ROUTE 8: HEATMAP SESSION END
+// ─────────────────────────────────────────────
+
+app.post(
+  '/api/heatmap/session/end',
+  authenticateHeatmap,
+  rateLimiter,
+  async (req, res) => {
+
+  try {
+
+    const { sessionId } = req.body;
+
+    if (!sessionId) {
+
+      return res.status(400).json({
+        error: 'sessionId required'
+      });
+    }
+
+    const session = heatmapSessions[sessionId];
+
+    if (!session) {
+
+      return res.status(404).json({
+        error: 'Session not found.'
+      });
+    }
+
+    session.endTime = Date.now();
+    session.status = 'completed';
+
+    const activeReasoningIndex = computeActiveReasoningIndex(session);
+    const thinkingComposition = computeThinkingComposition(session);
+    const frictionMap = computeFrictionMap(session);
+
+    const result = {
+
+      sessionId,
+      documentUrl: session.documentUrl,
+      documentTitle: session.documentTitle,
+      userId: session.userId,
+      startTime: session.startTime,
+      endTime: session.endTime,
+      durationMs: session.endTime - session.startTime,
+      activeReasoningIndex,
+      thinkingComposition,
+      frictionMap,
+      totalKeystrokes: session.totalKeystrokes,
+      totalPasteEvents: session.totalPasteEvents,
+      totalSocraticInteractions: session.totalSocraticInteractions,
+      sections: session.sections,
+      status: 'completed'
+    };
+
+    // Persist completed session.
+    saveHeatmapStore(heatmapSessions);
+
+    console.log(
+      '[/api/heatmap/session/end]',
+      {
+        sessionId,
+        activeReasoningIndex,
+        thinkingComposition,
+        frictionCount: frictionMap.length
+      }
+    );
+
+    return res.json(result);
+
+  } catch (err) {
+
+    console.error(
+      '[/api/heatmap/session/end]',
+      err.message
+    );
+
+    return res.status(500).json({
+      error: friendlyError(err)
+    });
+  }
+});
+
+// ─────────────────────────────────────────────
+// ROUTE 9: GET HEATMAP SESSION
+// ─────────────────────────────────────────────
+
+app.get(
+  '/api/heatmap/session/:sessionId',
+  authenticateHeatmap,
+  rateLimiter,
+  async (req, res) => {
+
+  try {
+
+    const { sessionId } = req.params;
+
+    const session = heatmapSessions[sessionId];
+
+    if (!session) {
+
+      return res.status(404).json({
+        error: 'Session not found.'
+      });
+    }
+
+    return res.json(session);
+
+  } catch (err) {
+
+    console.error(
+      '[/api/heatmap/session/:sessionId]',
+      err.message
+    );
+
+    return res.status(500).json({
+      error: friendlyError(err)
+    });
+  }
+});
+
+// ─────────────────────────────────────────────
+// ROUTE 10: HEATMAP AGGREGATE (EDUCATOR VIEW)
+// ─────────────────────────────────────────────
+
+app.get(
+  '/api/heatmap/aggregate',
+  authenticateHeatmap,
+  rateLimiter,
+  async (req, res) => {
+
+  try {
+
+    const sessions = Array.from(heatmapSessions.values());
+
+    if (sessions.length === 0) {
+
+      return res.json({
+        totalSessions: 0,
+        averageActiveReasoningIndex: 0,
+        averageThinkingComposition: {
+          socraticDialogue: 0,
+          crosswireSynthesis: 0,
+          passiveInput: 0
+        },
+        commonBlindSpots: [],
+        sessions: []
+      });
+    }
+
+    const completedSessions = sessions.filter(
+      s => s.status === 'completed'
+    );
+
+    const avgActiveReasoningIndex =
+      completedSessions.reduce(
+        (sum, s) => sum + computeActiveReasoningIndex(s),
+        0
+      ) / completedSessions.length;
+
+    const avgComposition = {
+
+      socraticDialogue: Math.round(
+        completedSessions.reduce(
+          (sum, s) => sum + computeThinkingComposition(s).socraticDialogue,
+          0
+        ) / completedSessions.length
+      ),
+
+      crosswireSynthesis: Math.round(
+        completedSessions.reduce(
+          (sum, s) => sum + computeThinkingComposition(s).crosswireSynthesis,
+          0
+        ) / completedSessions.length
+      ),
+
+      passiveInput: Math.round(
+        completedSessions.reduce(
+          (sum, s) => sum + computeThinkingComposition(s).passiveInput,
+          0
+        ) / completedSessions.length
+      )
+    };
+
+    // Collect common friction themes.
+    const allFriction = completedSessions.flatMap(s =>
+      computeFrictionMap(s).map(f => f.text)
+    );
+
+    const commonBlindSpots = [
+      ...new Set(allFriction)
+    ].slice(0, 5);
+
+    return res.json({
+
+      totalSessions: sessions.length,
+      completedSessions: completedSessions.length,
+      averageActiveReasoningIndex: Math.round(avgActiveReasoningIndex),
+      averageThinkingComposition: avgComposition,
+      commonBlindSpots,
+      sessions: completedSessions.map(s => ({
+
+        sessionId: s.sessionId,
+        documentTitle: s.documentTitle,
+        startTime: s.startTime,
+        endTime: s.endTime,
+        activeReasoningIndex: computeActiveReasoningIndex(s),
+        thinkingComposition: computeThinkingComposition(s),
+        frictionCount: computeFrictionMap(s).length
+      }))
+    });
+
+  } catch (err) {
+
+    console.error(
+      '[/api/heatmap/aggregate]',
+      err.message
+    );
+
+    return res.status(500).json({
+      error: friendlyError(err)
+    });
+  }
+});
+
+// ─────────────────────────────────────────────
+// ROUTE 11: RATE LIMIT STATUS
+// ─────────────────────────────────────────────
+
+app.get('/api/rate-limit-status', authenticateHeatmap, rateLimiter, async (req, res) => {
+
+  try {
+
+    const now = Date.now();
+    const remaining = rateLimitUntil > now ? Math.ceil((rateLimitUntil - now) / 1000) : 0;
+
+    return res.json({
+      rateLimited: remaining > 0,
+      retryAfterSeconds: remaining,
+      queuedRequests: rateLimitQueue.length
+    });
+
+  } catch (err) {
+
+    console.error(
+      '[/api/rate-limit-status]',
+      err.message
+    );
+
+    return res.status(500).json({
+      error: friendlyError(err)
     });
   }
 });
@@ -944,7 +1894,7 @@ Do not return code fences.
     );
 
     return res.status(500).json({
-      error: err.message
+      error: friendlyError(err)
     });
   }
 });
@@ -1073,7 +2023,7 @@ Return structured JSON matching the provided schema.
     );
 
     return res.status(500).json({
-      error: err.message
+      error: friendlyError(err)
     });
   }
 });
@@ -1138,6 +2088,11 @@ app.listen(
     console.log('✓ /api/bias');
     console.log('✓ /api/crosswire');
     console.log('✓ /api/heatmap');
+    console.log('✓ /api/heatmap/session/start');
+    console.log('✓ /api/heatmap/session/update');
+    console.log('✓ /api/heatmap/session/end');
+    console.log('✓ /api/heatmap/session/:sessionId');
+    console.log('✓ /api/heatmap/aggregate');
     console.log('✓ /api/microlearning');
     console.log('✓ /test-gemini');
     console.log('✓ /test-bias');
