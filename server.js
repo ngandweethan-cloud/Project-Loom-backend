@@ -17,12 +17,27 @@ const app = express();
 
 const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const HEATMAP_API_KEY = process.env.HEATMAP_API_KEY || 'dev-heatmap-key-change-me';
 
 const GEMINI_MODEL = 'gemini-3.5-flash';
 
 const GEMINI_URL =
   `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+
+// ─────────────────────────────────────────────
+// AI GATEWAY (Multi-Provider)
+// ─────────────────────────────────────────────
+
+const AIGateway = require('./ai-gateway');
+
+const aiGateway = new AIGateway(['groq', 'gemini']);
+
+// Queue processor — runs every 10 seconds to retry queued requests.
+setInterval(async () => {
+  await aiGateway.processQueue();
+}, 10000);
+
 
 // ─────────────────────────────────────────────
 // PERSISTENT HEATMAP STORE (file-based)
@@ -347,6 +362,14 @@ if (!GEMINI_API_KEY) {
   );
 } else {
   console.log('[Uni-Sphere] Gemini API key loaded.');
+}
+
+if (!GROQ_API_KEY) {
+  console.error(
+    '[Uni-Sphere] ERROR: GROQ_API_KEY is not configured. Groq provider unavailable.'
+  );
+} else {
+  console.log('[Uni-Sphere] Groq API key loaded.');
 }
 
 // ─────────────────────────────────────────────
@@ -773,13 +796,11 @@ Keep challenge_tooltip short and useful.
       ]
     };
 
-    const result = await callGemini({
-      systemPrompt,
-      userText: text,
-      responseSchema,
-      maxOutputTokens: 800,
-      thinkingLevel: 'minimal'
-    });
+    const result = await aiGateway.generate(
+      'cliches',
+      text,
+      { responseSchema }
+    );
 
     if (
       !result ||
@@ -943,13 +964,11 @@ Do not invent information.
       ]
     };
 
-    const result = await callGemini({
-      systemPrompt,
-      userText: text,
-      responseSchema,
-      maxOutputTokens: 800,
-      thinkingLevel: 'minimal'
-    });
+    const result = await aiGateway.generate(
+      'bias',
+      text,
+      { responseSchema }
+    );
 
     const requiredHats = [
       'White',
@@ -1089,13 +1108,11 @@ Do not invent fake scientific facts.
       ]
     };
 
-    const result = await callGemini({
-      systemPrompt,
-      userText: text,
-      responseSchema,
-      maxOutputTokens: 800,
-      thinkingLevel: 'low'
-    });
+    const result = await aiGateway.generate(
+      'crosswire',
+      text,
+      { responseSchema, domain: safeDomain }
+    );
 
     return res.json(result);
 
@@ -1256,13 +1273,11 @@ Do not invent research that is not represented by the tabs.
       `Anchor Topic: ${anchorTopic.trim()}\n\n` +
       `Open Tabs:\n${tabSummary}`;
 
-    const result = await callGemini({
-      systemPrompt,
-      userText: userContent,
-      responseSchema,
-      maxOutputTokens: 500,
-      thinkingLevel: 'minimal'
-    });
+    const result = await aiGateway.generate(
+      'heatmap',
+      userContent,
+      { responseSchema }
+    );
 
     return res.json(result);
 
@@ -1330,13 +1345,11 @@ Do not use markdown.
       ]
     };
 
-    const result = await callGemini({
-      systemPrompt,
-      userText: `Domain: ${blindSpot.trim()}`,
-      responseSchema,
-      maxOutputTokens: 400,
-      thinkingLevel: 'minimal'
-    });
+    const result = await aiGateway.generate(
+      'microlearning',
+      `Domain: ${blindSpot.trim()}`,
+      { responseSchema }
+    );
 
     if (
       !result ||
@@ -1842,6 +1855,39 @@ app.get('/api/rate-limit-status', authenticateHeatmap, rateLimiter, async (req, 
 });
 
 // ─────────────────────────────────────────────
+// ROUTE 12: AI STATUS (Provider Health)
+// ─────────────────────────────────────────────
+
+app.get('/api/ai/status', authenticateHeatmap, rateLimiter, async (req, res) => {
+
+  try {
+
+    const providerStatuses = aiGateway.getProviderStatuses();
+    const queueLength = aiGateway.getQueueLength();
+
+    return res.json({
+      providers: providerStatuses,
+      queueLength,
+      availableProviders: Object.entries(providerStatuses)
+        .filter(([, status]) => status.healthy)
+        .map(([name]) => name),
+      timestamp: Date.now()
+    });
+
+  } catch (err) {
+
+    console.error(
+      '[/api/ai/status]',
+      err.message
+    );
+
+    return res.status(500).json({
+      error: friendlyError(err)
+    });
+  }
+});
+
+// ─────────────────────────────────────────────
 // TEST: GEMINI
 // ─────────────────────────────────────────────
 
@@ -2083,6 +2129,8 @@ app.listen(
     console.log('🌐 Uni-Sphere Backend');
     console.log(`✓ Server running on port ${PORT}`);
     console.log(`✓ Gemini model: ${GEMINI_MODEL}`);
+    console.log(`✓ Groq model: ${process.env.GROQ_API_KEY ? 'configured' : 'NOT configured'}`);
+    console.log('✓ Multi-Provider AI Gateway enabled');
     console.log('✓ Structured JSON output enabled');
     console.log('✓ /api/cliches');
     console.log('✓ /api/bias');
@@ -2094,6 +2142,8 @@ app.listen(
     console.log('✓ /api/heatmap/session/:sessionId');
     console.log('✓ /api/heatmap/aggregate');
     console.log('✓ /api/microlearning');
+    console.log('✓ /api/ai/status');
+    console.log('✓ /api/rate-limit-status');
     console.log('✓ /test-gemini');
     console.log('✓ /test-bias');
     console.log('✓ /health');
